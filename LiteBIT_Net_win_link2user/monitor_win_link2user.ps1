@@ -30,6 +30,73 @@ function ConvertFrom-PortalJson([string]$Body) {
     return ($Body | ConvertFrom-Json)
 }
 
+function Get-PortalNetworkType { return [SrunUserNetwork] }
+function Get-PortalAdapters {
+    $Network = Get-PortalNetworkType
+    return $Network::GetAdapters()
+}
+
+function Get-PortalAdapter {
+    $Adapters = @(Get-PortalAdapters)
+    if ($script:PortalAdapter) {
+        $Current = @($Adapters | Where-Object {
+            $_.Id -eq $script:PortalAdapter.Id -and $_.Address -eq $script:PortalAdapter.Address -and $_.Index -eq $script:PortalAdapter.Index
+        })
+        if ($Current.Count) { return $Current[0] }
+        $script:PortalAdapter = $null
+    }
+    if (-not $Adapters.Count) { throw '未找到可用的校园网物理网卡。 / No usable physical network adapter was found.' }
+    return $Adapters[0]
+}
+
+function Get-PortalNetworkKey {
+    $Network = Get-PortalNetworkType
+    return $Network::NetworkKey($script:Config.server, (Get-PortalAdapter))
+}
+
+function Get-SavedNetworkAcID([string]$Key) {
+    if ($script:DisableNetworkCache -or $Key -cnotmatch '\A[a-f0-9]{64}\z') { return $null }
+    try {
+        $Path = Join-Path $DataDir 'ac-id-cache.json'
+        if (-not (Test-Path -LiteralPath $Path) -or (Get-Item -LiteralPath $Path).Length -gt 32768) { return $null }
+        $Cache = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+        $Property = $Cache.PSObject.Properties[$Key]
+        if ($Property) { return (ConvertTo-PortalAcID ([string]$Property.Value)) }
+    } catch {}
+    return $null
+}
+
+function Set-PortalNetworkKey {
+    $Key = Get-PortalNetworkKey
+    $script:Config | Add-Member -MemberType NoteProperty -Name ac_id_network_key -Value $Key -Force
+}
+
+function Save-NetworkAcID {
+    if ($script:DisableNetworkCache) { return }
+    try {
+        $ID = ConvertTo-PortalAcID ([string]$script:Config.ac_id)
+        if (-not $ID -or -not (Test-Path -LiteralPath $DataDir -PathType Container)) { return }
+        $Key = Get-PortalNetworkKey
+        $Cache = [ordered]@{}
+        $Path = Join-Path $DataDir 'ac-id-cache.json'
+        if ((Test-Path -LiteralPath $Path) -and (Get-Item -LiteralPath $Path).Length -le 32768) {
+            $Previous = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($Property in @($Previous.PSObject.Properties | Select-Object -Last 63)) {
+                $Value = ConvertTo-PortalAcID ([string]$Property.Value)
+                if ($Property.Name -cmatch '\A[a-f0-9]{64}\z' -and $Value) { $Cache[$Property.Name] = $Value }
+            }
+        }
+        $Cache[$Key] = $ID
+        $TempPath = Join-Path $DataDir ('ac-id-cache-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+        try {
+            $Cache | ConvertTo-Json -Compress | Set-Content -LiteralPath $TempPath -Encoding UTF8
+            Move-Item -LiteralPath $TempPath -Destination $Path -Force
+        } finally {
+            if ($TempPath -and (Test-Path -LiteralPath $TempPath)) { Remove-Item -LiteralPath $TempPath -Force }
+        }
+    } catch {} # A cache write failure must not turn a successful login into failure.
+}
+
 function Invoke-PortalRequest(
     [string]$Path,
     [System.Collections.IDictionary]$Parameters,
@@ -40,46 +107,209 @@ function Invoke-PortalRequest(
         $Pairs.Add([Uri]::EscapeDataString([string]$Key) + '=' + [Uri]::EscapeDataString([string]$Parameters[$Key]))
     }
     $Stamp = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    $Pairs.Add('callback=jQuery_srun_' + $Stamp)
+    $Pairs.Add('callback=jQuery_srun_' + $Stamp + '_' + [Guid]::NewGuid().ToString('N'))
     $Pairs.Add('_=' + $Stamp)
     $Url = $script:Config.server.TrimEnd('/') + $Path + '?' + ($Pairs -join '&')
-    $Request = [Net.HttpWebRequest]::Create($Url)
-    $Request.Proxy = $null
-    $Request.AllowAutoRedirect = $false
-    $Request.Timeout = $TimeoutMilliseconds
-    $Request.ReadWriteTimeout = $TimeoutMilliseconds
-    $Request.UserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) LiteBIT_Net_win_link2user/1.0'
-    $Request.Referer = $script:Config.server + '/srun_portal_pc?ac_id=' + $script:Config.ac_id + '&theme=bit'
-    $Request.Headers.Add('X-Requested-With', 'XMLHttpRequest')
-    $RequestTimer = [Diagnostics.Stopwatch]::StartNew()
-    $Response = $Request.GetResponse()
-    try {
-        $ResponseStream = $Response.GetResponseStream()
-        $Reader = New-Object IO.StreamReader($ResponseStream, [Text.Encoding]::UTF8)
+    $Network = Get-PortalNetworkType
+    $Adapters = if ($Path -eq '/cgi-bin/rad_user_info' -and -not $script:PortalAdapter) { @(Get-PortalAdapters) } else { @((Get-PortalAdapter)) }
+    if (-not $Adapters.Count) { throw '未找到可用的校园网物理网卡。 / No usable physical network adapter was found.' }
+    $Budget = [Diagnostics.Stopwatch]::StartNew()
+    foreach ($Adapter in $Adapters) {
         try {
-            $Buffer = New-Object char[] 4096
-            $Builder = New-Object Text.StringBuilder
-            while ($true) {
-                $Remaining = $TimeoutMilliseconds - [int]$RequestTimer.ElapsedMilliseconds
-                if ($Remaining -le 0) { throw [TimeoutException]::new('Portal request timed out.') }
-                if ($ResponseStream.CanTimeout) { $ResponseStream.ReadTimeout = $Remaining }
-                $Count = $Reader.Read($Buffer, 0, $Buffer.Length)
-                if ($Count -eq 0) { break }
-                $null = $Builder.Append($Buffer, 0, $Count)
-                if ($Builder.Length -gt 65536) { throw 'Portal response too large.' }
+            $Remaining = $TimeoutMilliseconds - [int]$Budget.ElapsedMilliseconds
+            if ($Remaining -le 0) { throw [TimeoutException]::new() }
+            if ($Adapters.Count -gt 1) { $Remaining = [Math]::Min($Remaining, 2500) }
+            $Page = $Network::Get($Url, $Adapter, $Remaining, 'LiteBIT_Net/PhysicalPortal', ($script:Config.server + '/srun_portal_pc?ac_id=' + $script:Config.ac_id + '&theme=bit'), $true)
+            if ($Page.Status -ne 200) { throw [IO.IOException]::new('Unexpected portal HTTP status.') }
+            $Result = ConvertFrom-PortalJson $Page.Body
+            if ($Path -eq '/cgi-bin/rad_user_info' -and $Result.error -notin @('ok','not_online','not_online_error')) {
+                throw [IO.IOException]::new('Unrecognized portal status response.')
             }
-            $Body = $Builder.ToString()
-        } finally { $Reader.Dispose() }
-    } finally { $Response.Dispose() }
-    return (ConvertFrom-PortalJson $Body)
+            $script:PortalAdapter = $Adapter
+            return $Result
+        } catch {
+            if ($Path -ne '/cgi-bin/rad_user_info' -or $Adapters.Count -eq 1) { throw }
+        }
+    }
+    throw [IO.IOException]::new('The campus portal was not reachable through a physical network adapter.')
+}
+
+# Copyright (c) 2026 LiteBIT_Net contributors
+# SPDX-License-Identifier: GPL-3.0-only
+# Read-only discovery. Never send account, password or cookies to probe sites.
+function ConvertTo-PortalAcID([string]$Value) {
+    $Number = 0
+    if ($Value -cmatch '\A[1-9][0-9]{0,9}\z' -and [int]::TryParse($Value, [ref]$Number)) { return [string]$Number }
+    return $null
+}
+
+function Test-AcIDPortalUri([uri]$Uri) {
+    $Server = [uri]$script:Config.server
+    return ($Uri -and $Uri.IsAbsoluteUri -and -not $Uri.UserInfo -and
+        $Uri.Scheme -eq $Server.Scheme -and $Uri.Authority -eq $Server.Authority -and
+        $Uri.AbsolutePath -match '\A/(?:srun_portal_(?:pc|phone|success)|index_[0-9]+\.html)?\z')
+}
+
+function Get-AcIDFromUri([uri]$Uri) {
+    $Values = New-Object 'System.Collections.Generic.List[string]'
+    if (Test-AcIDPortalUri $Uri) {
+        foreach ($Pair in $Uri.Query.TrimStart('?').Split('&')) {
+            $Parts = $Pair.Split('=', 2)
+            if ($Parts.Count -eq 2 -and [uri]::UnescapeDataString($Parts[0]) -ceq 'ac_id') {
+                $Value = ConvertTo-PortalAcID ([uri]::UnescapeDataString($Parts[1]))
+                if (-not $Value) { return [pscustomobject]@{State='Conflict'; Value=$null} }
+                if (-not $Values.Contains($Value)) { $Values.Add($Value) }
+            }
+        }
+    }
+    if ($Values.Count -gt 1) { return [pscustomobject]@{State='Conflict'; Value=$null} }
+    if ($Values.Count -eq 1) { return [pscustomobject]@{State='Detected'; Value=$Values[0]} }
+    return [pscustomobject]@{State='Unknown'; Value=$null}
+}
+
+function Invoke-AcIDProbe([uri]$Uri, [int]$TimeoutMilliseconds) {
+    $Network = Get-PortalNetworkType
+    return $Network::Get($Uri.AbsoluteUri, (Get-PortalAdapter), $TimeoutMilliseconds, 'LiteBIT_Net/AcIDDiscovery', '', $false)
+}
+
+function Get-AcIDPageRedirects([string]$Body) {
+    # Parse only literal redirects; do not run scripts or follow ordinary links.
+    $Pattern = '(?is)(?:(?:window\.)?location(?:\.href)?\s*=\s*|(?:window\.)?location\.(?:replace|assign)\s*\(\s*)["''](?<url>[^"''<>]{1,2048})["'']'
+    foreach ($Match in [regex]::Matches($Body, $Pattern)) {
+        [Net.WebUtility]::HtmlDecode($Match.Groups['url'].Value.Replace('\/', '/'))
+    }
+    foreach ($Meta in [regex]::Matches($Body, '(?is)<meta\b[^>]{0,2048}>')) {
+        if ($Meta.Value -notmatch '(?i)http-equiv\s*=\s*["'']refresh["'']') { continue }
+        $Content = [regex]::Match($Meta.Value, '(?is)\bcontent\s*=\s*["''](?<value>[^"'']*)["'']')
+        $Target = [regex]::Match($Content.Groups['value'].Value, '(?i)(?:^|;)\s*url\s*=\s*(?<url>.+)\z')
+        if ($Target.Success) { [Net.WebUtility]::HtmlDecode($Target.Groups['url'].Value.Trim()) }
+    }
+}
+
+function Find-PortalAcID {
+    $IDs = New-Object 'System.Collections.Generic.List[string]'
+    $Conflict = $false
+    $Budget = [Diagnostics.Stopwatch]::StartNew()
+    # Start without ac_id: let the portal select the value for this client/connection.
+    $PortalEntry = $script:Config.server.TrimEnd('/') + '/'
+    foreach ($Probe in @($PortalEntry)) {
+        $Uri = [uri]$Probe
+        for ($Hop = 0; $Hop -lt 4; $Hop++) {
+            if ($Budget.ElapsedMilliseconds -ge 6000) { break }
+            try {
+                $Candidate = Get-AcIDFromUri $Uri
+                if ($Candidate.State -eq 'Conflict') { $Conflict = $true; break }
+                if ($Candidate.State -eq 'Detected') { $IDs.Add($Candidate.Value); break }
+                $Timeout = [Math]::Min(2000, 6000 - [int]$Budget.ElapsedMilliseconds)
+                if ($Timeout -lt 1) { break }
+                $Page = Invoke-AcIDProbe $Uri $Timeout
+                $Targets = @()
+                if ($Page.Status -in @(301,302,303,307,308) -and $Page.Location) { $Targets += $Page.Location }
+                if ($Page.Status -eq 200) {
+                    $Targets += @(Get-AcIDPageRedirects $Page.Body)
+                    if (Test-AcIDPortalUri $Uri) {
+                        foreach ($InputTag in [regex]::Matches($Page.Body, '(?is)<input\b[^>]{0,2048}>')) {
+                            $Attributes = @{}
+                            foreach ($Attribute in [regex]::Matches($InputTag.Value, '(?is)\b(?<name>name|id|value)\s*=\s*["''](?<value>[^"'']*)["'']')) {
+                                $Attributes[$Attribute.Groups['name'].Value.ToLowerInvariant()] = $Attribute.Groups['value'].Value
+                            }
+                            if ($Attributes.name -eq 'ac_id' -or $Attributes.id -eq 'ac_id') {
+                                $ID = ConvertTo-PortalAcID $Attributes.value
+                                if ($ID) { $IDs.Add($ID) } else { $Conflict = $true }
+                            }
+                        }
+                    }
+                }
+                $NextUris = @()
+                foreach ($Target in $Targets) {
+                    $Next = [uri]::new($Uri, [Net.WebUtility]::HtmlDecode([string]$Target))
+                    if (Test-AcIDPortalUri $Next) { $NextUris += $Next.AbsoluteUri }
+                }
+                $NextUris = @($NextUris | Select-Object -Unique)
+                if ($NextUris.Count -gt 1) { $Conflict = $true; break }
+                if ($NextUris.Count -eq 0) { break }
+                $Uri = [uri]$NextUris[0]
+            } catch { break } # Do not print URLs or response bodies.
+        }
+        if ($Probe -eq $PortalEntry) {
+            $PortalIDs = @($IDs | Select-Object -Unique)
+            if ($Conflict -or $PortalIDs.Count -gt 1) { return [pscustomobject]@{State='Conflict'; Value=$null} }
+            if ($PortalIDs.Count -eq 1) { return [pscustomobject]@{State='Detected'; Value=$PortalIDs[0]} }
+        }
+    }
+    $UniqueIDs = @($IDs | Select-Object -Unique)
+    if ($Conflict -or $UniqueIDs.Count -gt 1) { return [pscustomobject]@{State='Conflict'; Value=$null} }
+    if ($UniqueIDs.Count -eq 1) { return [pscustomobject]@{State='Detected'; Value=$UniqueIDs[0]} }
+    return [pscustomobject]@{State='Unknown'; Value=$null}
+}
+
+
+function Set-SetupPortalAcID {
+    $script:AcIDFallbackPending = $false
+    $Detection = Find-PortalAcID
+    if ($Detection.State -eq 'Detected') {
+        $script:Config.ac_id = $Detection.Value
+        $script:Config.ac_id_mode = 'auto'
+        Set-PortalNetworkKey
+        return
+    }
+    $Saved = Get-SavedNetworkAcID (Get-PortalNetworkKey)
+    if ($Saved) {
+        $script:Config.ac_id = $Saved
+        $script:Config.ac_id_mode = 'auto'
+        Set-PortalNetworkKey
+        return
+    }
+    # Authentication candidates are deferred until the existing verification flow authorizes them.
+    $script:Config.ac_id = '1'
+    $script:Config.ac_id_mode = 'candidate'
+    Set-PortalNetworkKey
+    $script:AcIDFallbackPending = $true
+}
+
+function Resolve-PortalAcID {
+    $Key = Get-PortalNetworkKey
+    if ($script:Config.ac_id_mode -in @('manual','candidate') -and
+        (-not $script:Config.ac_id_network_key -or $script:Config.ac_id_network_key -eq $Key)) {
+        return [bool](ConvertTo-PortalAcID ([string]$script:Config.ac_id))
+    }
+    $Detection = Find-PortalAcID
+    if ($Detection.State -eq 'Detected') {
+        $script:Config.ac_id = $Detection.Value
+        $script:Config.ac_id_mode = 'auto'
+        Set-PortalNetworkKey
+        return $true
+    }
+    $Saved = Get-SavedNetworkAcID $Key
+    if ($Saved) { $script:Config.ac_id = $Saved; Set-PortalNetworkKey; return $true }
+    if ($Detection.State -eq 'Conflict') { return $false }
+    if (-not $script:Config.ac_id_network_key -or $script:Config.ac_id_network_key -eq $Key) {
+        return [bool](ConvertTo-PortalAcID ([string]$script:Config.ac_id))
+    }
+    return $false
+}
+
+function Get-PortalLoginChallenge([string]$IP) {
+    # A challenge is bound to its request IP. Refresh it before switching IP.
+    for ($Attempt = 0; $Attempt -lt 2; $Attempt++) {
+        $Challenge = Invoke-PortalRequest '/cgi-bin/get_challenge' @{username=$script:Config.username; ip=$IP}
+        if ($Challenge.error -ne 'ok' -or -not $Challenge.challenge) { return $null }
+        $ReportedIP = [string]$Challenge.client_ip
+        if (-not $ReportedIP -or $ReportedIP -ceq $IP) {
+            return [pscustomobject]@{Response=$Challenge; IP=$IP}
+        }
+        [Net.IPAddress]$ParsedIP = $null
+        if ($Attempt -ne 0 -or
+            $ReportedIP -cnotmatch '\A[0-9]{1,3}(?:\.[0-9]{1,3}){3}\z' -or
+            -not [Net.IPAddress]::TryParse($ReportedIP, [ref]$ParsedIP) -or
+            $ParsedIP.ToString() -cne $ReportedIP -or
+            $ParsedIP.Equals([Net.IPAddress]::Any)) { return $null }
+        $IP = $ReportedIP
+    }
 }
 
 function Get-PortalRouteIP {
-    $Socket = New-Object Net.Sockets.Socket([Net.Sockets.AddressFamily]::InterNetwork, [Net.Sockets.SocketType]::Dgram, [Net.Sockets.ProtocolType]::Udp)
-    try {
-        $Socket.Connect(([Uri]$script:Config.server).Host, 80)
-        return $Socket.LocalEndPoint.Address.ToString()
-    } finally { $Socket.Dispose() }
+    return (Get-PortalAdapter).Address
 }
 
 function Get-VerificationTimeMilliseconds {
@@ -89,7 +319,7 @@ function Get-VerificationTimeMilliseconds {
 function Get-SafeVerificationStatusCode([string]$Code) {
     # Never echo arbitrary response text: even an error field may contain credentials.
     if ($Code -in @('ok', 'not_online', 'not_online_error', 'password_error', 'user_not_exist', 'ip_already_online_error', 'logout_error')) { return $Code }
-    if ($Code -cmatch '^E[0-9]{3,6}$') { return $Code }
+    if ($Code -cmatch '\AE[0-9]{3,6}\z') { return $Code }
     if (-not $Code) { return 'missing_status' }
     return 'unknown_status'
 }
@@ -135,15 +365,21 @@ function Wait-NewCredentialConfirmation {
     return 'Unknown'
 }
 
-function Invoke-CredentialLogin([switch]$RequireUsername) {
+function Invoke-SelectedAcIDLogin([switch]$RequireUsername) {
     $script:CredentialConfirmationUnknown = $false
+    $script:StopAcIDCandidates = $false
+    if ($script:Config.ac_id_mode -eq 'candidate') {
+        Write-MonitorLog ('AC_ID_TRY 正在尝试 ac_id / Trying ac_id: ' + $script:Config.ac_id)
+    }
     $IP = Get-PortalRouteIP
-    $Challenge = Invoke-PortalRequest '/cgi-bin/get_challenge' @{username=$script:Config.username; ip=$IP}
-    if ($Challenge.error -ne 'ok' -or -not $Challenge.challenge) {
+    $Selection = Get-PortalLoginChallenge $IP
+    if (-not $Selection) {
+        $script:StopAcIDCandidates = $true
         Write-MonitorLog 'CHALLENGE_FAILED 获取认证挑战值失败，下次检查时重试。 / Failed to obtain the authentication challenge; retry on the next check.'
         return $false
     }
-    if ($Challenge.client_ip) { $IP = [string]$Challenge.client_ip }
+    $Challenge = $Selection.Response
+    $IP = $Selection.IP
     $Parameters = [SrunUserCrypto]::LoginParameters(
         [string]$script:Config.username, $script:Password, $IP,
         [string]$Challenge.challenge, [string]$script:Config.ac_id
@@ -154,26 +390,125 @@ function Invoke-CredentialLogin([switch]$RequireUsername) {
     if ($Result.error -eq 'ok' -and [string]$Result.suc_msg -notmatch 'already_online') {
         Write-MonitorLog 'LOGIN_ACCEPTED 登录请求已接受，正在核实认证状态。 / Login request accepted; verifying authentication status.'
         if ($RequireUsername) {
-            if ((Wait-NewCredentialConfirmation) -eq 'Verified') { return $true }
+            if ((Wait-NewCredentialConfirmation) -eq 'Verified') { Save-NetworkAcID; return $true }
             $script:CredentialConfirmationUnknown = $true
             return $false
         }
         $Verified = Invoke-PortalRequest '/cgi-bin/rad_user_info' @{}
         if ($Verified.error -eq 'ok') {
+            Save-NetworkAcID
             Write-MonitorLog ('LOGIN_OK 自动登录已核实成功 / Automatic login verified; IP=' + $Verified.online_ip)
             return $true
         }
         Write-MonitorLog 'LOGIN_NOT_CONFIRMED 尚未确认认证成功，下次检查时重试。 / Authentication is not confirmed; retry on the next check.'
         return $false
     }
+    $script:StopAcIDCandidates = Test-PermanentCredentialFailure $Result
     $Code = if ([string]$Result.suc_msg -match 'already_online') { [string]$Result.suc_msg } else { [string]$Result.error }
     $Code = Get-SafeVerificationStatusCode $Code
-    Write-MonitorLog ('LOGIN_FAILED 自动登录失败 / Automatic login failed; code=' + $Code + '；下次检查时重试。 / Retry on the next check.')
+    if ($Code -in @('unknown_status','missing_status') -and [string]$Result.ecode -cmatch '\AE[0-9]{3,6}\z') {
+        $Code = [string]$Result.ecode
+    }
+    $Retry = if ($script:Config.ac_id_mode -eq 'candidate') { '' } else { '；下次检查时重试。 / Retry on the next check.' }
+    Write-MonitorLog ('LOGIN_FAILED 自动登录失败 / Automatic login failed; code=' + $Code + $Retry)
     return $false
+}
+
+function Read-ManualPortalAcID {
+    while ($true) {
+        $Answer = (Read-Host 'ac_id（无法自动识别，请输入） / ac_id (cannot detect automatically; enter it)').Trim()
+        $ID = ConvertTo-PortalAcID $Answer
+        if ($ID) {
+            $script:Config.ac_id = $ID
+            $script:Config.ac_id_mode = 'manual'
+            Set-PortalNetworkKey
+            $script:AcIDFallbackPending = $false
+            return
+        }
+    }
+}
+
+function Test-PermanentCredentialFailure($Result) {
+    foreach ($Field in @('error','res','ecode','error_msg','ploy_msg')) {
+        $Value = [string]$Result.$Field
+        if ($Value.Length -gt 512) { continue }
+        if ($Value -cmatch '\A[ \t]*(E[0-9]{3,6})(?=\z|[ \t:：,，.()（）-])' -and
+            $Matches[1] -in @('E2531','E2553','E2606','E5992')) { return $true }
+        $Word = $Value.Trim() -replace '[_,. \t]', ''
+        if ($Word -in @('PasswordError','UserNotExist','UserNotExists','UserDisabled')) { return $true }
+    }
+    return $false
+}
+
+function Invoke-AcIDFallbackLogin {
+    $Previous = @{ID=$script:Config.ac_id; Mode=$script:Config.ac_id_mode; Key=$script:Config.ac_id_network_key}
+    $Keep = $false
+    try {
+        foreach ($ID in @('1','8')) {
+            $script:Config.ac_id = $ID
+            $script:Config.ac_id_mode = 'candidate'
+            Set-PortalNetworkKey
+            if (Invoke-SelectedAcIDLogin -RequireUsername) {
+                $script:Config.ac_id_mode = 'auto'
+                $Keep = $true
+                return $true
+            }
+            # An accepted but unconfirmed login is not followed by another login.
+            if ($script:CredentialConfirmationUnknown) {
+                $script:Config.ac_id_mode = 'auto'
+                $Keep = $true
+                return $false
+            }
+            if ($script:StopAcIDCandidates) { return $false }
+        }
+        Write-MonitorLog 'AC_ID_FAILED 未找到可用的 ac_id，下次检查时重试。 / No usable ac_id found; retry on the next check.'
+        return $false
+    } finally {
+        if (-not $Keep) {
+            $script:Config.ac_id = $Previous.ID
+            $script:Config.ac_id_mode = $Previous.Mode
+            $script:Config | Add-Member -MemberType NoteProperty -Name ac_id_network_key -Value $Previous.Key -Force
+        }
+    }
+}
+
+function Invoke-CredentialLogin([switch]$RequireUsername) {
+    $script:CredentialConfirmationUnknown = $false
+    $script:StopAcIDCandidates = $false
+    if (Resolve-PortalAcID) { return (Invoke-SelectedAcIDLogin -RequireUsername:$RequireUsername) }
+    return (Invoke-AcIDFallbackLogin)
+}
+
+function Test-NewCredentials([switch]$AllowDisconnect) {
+    if (-not $script:AcIDFallbackPending) { return (Test-NewCredentialsCore -AllowDisconnect:$AllowDisconnect) }
+    foreach ($ID in @('1','8')) {
+        $script:Config.ac_id = $ID
+        $script:Config.ac_id_mode = 'candidate'
+        Set-PortalNetworkKey
+        $script:StopAcIDCandidates = $false
+        $Result = Test-NewCredentialsCore -AllowDisconnect:$AllowDisconnect
+        if ($Result -eq 'DisconnectRequired') { return $Result }
+        if ($Result -in @('Verified','Unknown')) {
+            $script:AcIDFallbackPending = $false
+            $script:Config.ac_id_mode = 'auto'
+            return $Result
+        }
+        if ($script:StopAcIDCandidates) {
+            $script:AcIDFallbackPending = $false
+            $script:Config.ac_id = ''
+            $script:Config.ac_id_mode = 'auto'
+            return 'Failed'
+        }
+    }
+    $script:AcIDFallbackPending = $false
+    $script:Config.ac_id = ''
+    $script:Config.ac_id_mode = 'auto'
+    return 'AcIDRequired'
 }
 
 function Test-AndRestoreLogin {
     try {
+        $script:PortalAdapter = $null
         $Status = Invoke-PortalRequest '/cgi-bin/rad_user_info' @{}
         if ($Status.error -eq 'ok') {
             Write-MonitorLog ('ONLINE 已认证 / Authenticated; IP=' + $Status.online_ip)
@@ -188,7 +523,7 @@ function Test-AndRestoreLogin {
     }
 }
 
-function Test-NewCredentials([switch]$AllowDisconnect) {
+function Test-NewCredentialsCore([switch]$AllowDisconnect) {
     $script:CredentialConfirmationUnknown = $false
     try {
         $Status = Invoke-PortalRequest '/cgi-bin/rad_user_info' @{}
@@ -223,6 +558,7 @@ function Test-NewCredentials([switch]$AllowDisconnect) {
             Write-MonitorLog 'VERIFY_NOT_OFFLINE 未确认下线，未验证新凭据。 / Sign-out was not confirmed; new credentials were not verified.'
             return 'Failed'
         }
+        if ($script:Config.ac_id_mode -eq 'candidate') { Set-PortalNetworkKey }
         Write-MonitorLog 'VERIFY_LOGIN 正在使用新凭据登录…… / Logging in with the new credentials...'
         if (Invoke-CredentialLogin -RequireUsername) {
             Write-MonitorLog 'CREDENTIALS_VALID 新凭据验证成功。 / New credentials verified.'
@@ -231,6 +567,7 @@ function Test-NewCredentials([switch]$AllowDisconnect) {
         if ($script:CredentialConfirmationUnknown) { return 'Unknown' }
         return 'Failed'
     } catch {
+        $script:StopAcIDCandidates = $true
         Write-MonitorLog ('VERIFY_FAILED 新凭据验证未成功 / New credential verification did not succeed; type=' + $_.Exception.GetType().Name)
         return 'Failed'
     }
@@ -247,6 +584,7 @@ function Initialize-UserConfiguration {
 
 try {
     Add-Type -AssemblyName System.Security
+    if (-not ('SrunUserNetwork' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'network_win_link2user.cs') }
     if (-not ('SrunUserCrypto' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'crypto_win_link2user.cs') }
     if ($LibraryOnly) { return }
     Initialize-UserConfiguration
