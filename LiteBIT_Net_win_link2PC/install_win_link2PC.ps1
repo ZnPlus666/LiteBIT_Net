@@ -71,15 +71,26 @@ function Invoke-SetupVerification(
     try { $script:Password = [Text.Encoding]::UTF8.GetString($Raw) }
     finally { [Array]::Clear($Raw, 0, $Raw.Length) }
     try {
+        Set-SetupPortalAcID
         Write-Host '正在验证新凭据…… / Verifying new credentials...' -ForegroundColor Cyan
-        $Result = Test-NewCredentials
-        if ($Result -eq 'DisconnectRequired') {
-            $Answer = Read-Host '进行账号密码正确性验证将注销当前登录！输入 Y 确认验证，输入 N 或其他跳过验证。 / Verifying the account and password will sign out of the current session! Enter Y to verify, or N or anything else to skip verification.'
-            if ($Answer -notin @('Y', 'y')) {
-                Write-MonitorLog 'VERIFY_SKIPPED 已跳过账号密码正确性验证。 / Account/password verification skipped.'
-                return 'Skipped'
+        $AllowDisconnect = $false
+        while ($true) {
+            $Result = Test-NewCredentials -AllowDisconnect:$AllowDisconnect
+            if ($Result -eq 'DisconnectRequired') {
+                $Answer = Read-Host '进行账号密码正确性验证将注销当前登录！输入 Y 确认验证，输入 N 或其他跳过验证。 / Verifying the account and password will sign out of the current session! Enter Y to verify, or N or anything else to skip verification.'
+                if ($Answer -notin @('Y', 'y')) {
+                    if ($script:AcIDFallbackPending) { Read-ManualPortalAcID }
+                    Write-MonitorLog 'VERIFY_SKIPPED 已跳过账号密码正确性验证。 / Account/password verification skipped.'
+                    return 'Skipped'
+                }
+                $AllowDisconnect = $true
+                continue
             }
-            $Result = Test-NewCredentials -AllowDisconnect
+            if ($Result -eq 'AcIDRequired') {
+                Read-ManualPortalAcID
+                continue
+            }
+            break
         }
         if ($Result -eq 'Unknown') {
             $Answer = Read-Host '是否继续创建任务？输入 Y 确认，输入 N 或其他中止。 / Continue creating the task? Enter Y to confirm, or N or anything else to abort.'
@@ -88,7 +99,12 @@ function Invoke-SetupVerification(
             return 'Unverified'
         }
         return $Result
-    } finally { $script:Password = $null }
+    } finally {
+        $Candidate.ac_id = $script:Config.ac_id
+        $Candidate.ac_id_mode = $script:Config.ac_id_mode
+        $Candidate.ac_id_network_key = $script:Config.ac_id_network_key
+        $script:Password = $null
+    }
 }
 
 function Stop-TaskForVerification([string]$Name) {
@@ -126,7 +142,7 @@ $PrincipalCheck = New-Object Security.Principal.WindowsPrincipal($Identity)
 if (-not $PrincipalCheck.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw '需要管理员权限。 / Administrator privileges are required.'
 }
-foreach ($File in @('monitor_win_link2PC.ps1', 'crypto_win_link2PC.cs')) {
+foreach ($File in @('monitor_win_link2PC.ps1', 'crypto_win_link2PC.cs', 'network_win_link2PC.cs')) {
     if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $File))) {
         throw "缺少程序文件 / Program file missing: $File"
     }
@@ -166,7 +182,9 @@ $Configuration = [ordered]@{
     server = 'http://10.0.0.55'
     username = $Username
     password_machine_dpapi = [Convert]::ToBase64String($Encrypted)
-    ac_id = '8'
+    ac_id = ''
+    ac_id_mode = 'auto'
+    ac_id_network_key = ''
     check_interval_seconds = $IntervalSeconds
 }
 foreach ($Dir in @($CodeDir, $DataDir)) { Assert-PlainPath $Dir }
@@ -195,7 +213,7 @@ try {
     }
     New-Item -ItemType Directory -Path $CodeDir -Force | Out-Null
     Protect-AppPath $CodeDir $true
-    foreach ($File in @('monitor_win_link2PC.ps1', 'crypto_win_link2PC.cs')) {
+    foreach ($File in @('monitor_win_link2PC.ps1', 'crypto_win_link2PC.cs', 'network_win_link2PC.cs')) {
         $Destination = Join-Path $CodeDir $File
         Assert-PlainPath $Destination
         if (Test-Path -LiteralPath $Destination) { Protect-AppPath $Destination $false }
