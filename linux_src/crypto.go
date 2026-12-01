@@ -34,6 +34,9 @@ type Config struct {
 	Interval          int64  `json:"check_interval_seconds"`
 	PasswordEncrypted string `json:"password_encrypted"`
 	Nonce             string `json:"nonce"`
+	// Keep optional fields last: old format-2 ciphertext must retain its AAD.
+	AcIDMode       string `json:"ac_id_mode,omitempty"`
+	AcIDNetworkKey string `json:"ac_id_network_key,omitempty"`
 }
 
 func fail(s string) error { return fmt.Errorf("%s", s) }
@@ -131,7 +134,7 @@ func validateConfig(c Config) error {
 			return fail("服务器端口无效。 / Invalid server port.")
 		}
 	}
-	if !regexp.MustCompile(`^[0-9]{1,8}$`).MatchString(c.AcID) {
+	if !validAcID(c.AcID) || (c.AcIDMode != "" && c.AcIDMode != "auto" && c.AcIDMode != "manual") || (c.AcIDNetworkKey != "" && !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(c.AcIDNetworkKey)) {
 		return fail("认证参数无效。 / Invalid authentication parameters.")
 	}
 	return validateCredentials(c.Username, "placeholder")

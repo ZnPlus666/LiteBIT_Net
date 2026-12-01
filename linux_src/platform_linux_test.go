@@ -6,12 +6,72 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestLinuxPhysicalSocketBinding(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	loopback, err := net.InterfaceByName("lo")
+	if err != nil {
+		t.Skip("no loopback interface")
+	}
+	n := Network{Name: loopback.Name, Address: "127.0.0.1"}
+	d := networkDialer(&n, time.Second)
+	conn, err := d.DialContext(context.Background(), "tcp4", listener.Addr().String())
+	if err != nil {
+		var pe PortalError
+		if errors.As(err, &pe) && pe.Code == "interface_bind_denied" {
+			t.Skip("kernel/security policy denies unprivileged SO_BINDTODEVICE")
+		}
+		t.Fatal(err)
+	}
+	conn.Close()
+	n.Name = "litebit-no-such-interface"
+	if conn, err = d.DialContext(context.Background(), "tcp4", listener.Addr().String()); err == nil {
+		conn.Close()
+		t.Fatal("failed interface bind fell back to the default route")
+	}
+}
+
+func TestLinuxAcIDCachePermissionsAndRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	if err := secureDirectory(dir); err != nil {
+		t.Fatal(err)
+	}
+	p, _, _, _ := scriptedPortal(nil)
+	n := fixtureNetwork()
+	p.Network = &n
+	p.CachePath = filepath.Join(dir, "ac-id-cache.json")
+	p.rememberAcID()
+	key := p.networkKey()
+	if p.cachedAcID(key) != "8" {
+		t.Fatal("verified cache round trip failed")
+	}
+	info, err := os.Stat(p.CachePath)
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatal("cache permissions")
+	}
+	body, err := readManaged(p.CachePath, true, 65536)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{p.Password, p.Config.Username, n.Hardware, n.Address, n.Name} {
+		if bytes.Contains(body, []byte(secret)) {
+			t.Fatal("cache exposed raw personal/network data")
+		}
+	}
+}
 
 func TestLinuxStoragePermissionsAndSymlinks(t *testing.T) {
 	dir := t.TempDir()

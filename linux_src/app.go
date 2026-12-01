@@ -20,7 +20,7 @@ import (
 
 // Each release mode is built from this same source via -X main.mode=...
 var mode = "link2user"
-var buildVersion = "native-v2"
+var buildVersion = "native-v3"
 
 type controlled struct{ Message string }
 
@@ -137,22 +137,37 @@ func readCredentials(in *Input) (Config, string, error) {
 		}
 		fmt.Println(err)
 	}
-	c := Config{Format: 2, Mode: mode, Server: "http://10.0.0.55", Username: name, AcID: "8", Interval: interval}
+	c := Config{Format: 2, Mode: mode, Server: "http://10.0.0.55", Username: name, AcID: "1", AcIDMode: "auto", Interval: interval}
 	return c, pw, validateConfig(c)
 }
 func setupVerification(p *Portal, read func(string) (string, error)) error {
 	fmt.Println("正在验证新凭据…… / Verifying new credentials...")
 	result := p.verify(false)
-	if result == "DisconnectRequired" {
-		answer, err := read("进行账号密码正确性验证将注销当前登录！输入 Y 确认验证，输入 N 或其他跳过验证。 / Verifying the account and password will sign out of the current session! Enter Y to verify, or N or anything else to skip verification. ")
-		if err != nil {
-			return err
+	allowDisconnect := false
+	for {
+		if result == "DisconnectRequired" {
+			answer, err := read("进行账号密码正确性验证将注销当前登录！输入 Y 确认验证，输入 N 或其他跳过验证。 / Verifying the account and password will sign out of the current session! Enter Y to verify, or N or anything else to skip verification. ")
+			if err != nil {
+				return err
+			}
+			if !strings.EqualFold(strings.TrimSpace(answer), "Y") {
+				p.emit("VERIFY_SKIPPED 已跳过账号密码正确性验证。 / Account/password verification skipped.")
+				if p.FallbackPending {
+					return p.manualAcID(read)
+				}
+				return nil
+			}
+			allowDisconnect = true
+			result = p.verify(true)
 		}
-		if !strings.EqualFold(strings.TrimSpace(answer), "Y") {
-			p.emit("VERIFY_SKIPPED 已跳过账号密码正确性验证。 / Account/password verification skipped.")
-			return nil
+		if result == "AcIDRequired" {
+			if err := p.manualAcID(read); err != nil {
+				return err
+			}
+			result = p.verify(allowDisconnect)
+			continue
 		}
-		result = p.verify(true)
+		break
 	}
 	if result == "Unknown" {
 		answer, err := read("是否继续创建任务？输入 Y 确认，输入 N 或其他中止。 / Continue creating the task? Enter Y to confirm, or N or anything else to abort. ")
@@ -189,7 +204,7 @@ func ownedUnit(l Layout, state map[string]string, store Store) error {
 func isRunning(state string) bool {
 	return state == "active" || state == "activating" || state == "reloading"
 }
-func installConfig(ctx context.Context, l Layout, m TaskManager, store Store, c Config, password string, source []byte, verify func() error) (result error) {
+func installConfig(ctx context.Context, l Layout, m TaskManager, store Store, c Config, password string, source []byte, verify func(*Config) error) (result error) {
 	if err := validateConfig(c); err != nil {
 		return err
 	}
@@ -232,15 +247,6 @@ func installConfig(ctx context.Context, l Layout, m TaskManager, store Store, c 
 	if len(key) != 32 {
 		return fail("密钥文件无效。 / Invalid key file.")
 	}
-	sealed, err := sealConfig(c, password, key)
-	if err != nil {
-		return err
-	}
-	body, err := json.MarshalIndent(sealed, "", "  ")
-	if err != nil {
-		return fail("配置无效。 / Invalid configuration.")
-	}
-	body = append(body, '\n')
 	unit, err := serviceText(l)
 	if err != nil {
 		return err
@@ -326,9 +332,18 @@ func installConfig(ctx context.Context, l Layout, m TaskManager, store Store, c 
 			return fail("无法停止原任务，未验证新凭据。 / Cannot stop the previous task; new credentials were not verified.")
 		}
 	}
-	if err = verify(); err != nil {
+	if err = verify(&c); err != nil {
 		return err
 	}
+	sealed, err := sealConfig(c, password, key)
+	if err != nil {
+		return err
+	}
+	body, err := json.MarshalIndent(sealed, "", "  ")
+	if err != nil {
+		return fail("配置无效。 / Invalid configuration.")
+	}
+	body = append(body, '\n')
 	if ctx.Err() != nil {
 		return fail("操作已取消。 / Operation cancelled.")
 	}
@@ -401,8 +416,15 @@ func install(ctx context.Context, l Layout, m Manager) error {
 		return fail("无法读取程序。 / Cannot read the program.")
 	}
 	p := newPortal(c, password, FileLog{l.LogPath, true}, ctx)
+	p.CachePath = filepath.Join(l.DataDir, "ac-id-cache.json")
 	defer func() { p.Password = ""; password = "" }()
-	return installConfig(ctx, l, m, diskStore{}, c, password, source, func() error { return setupVerification(p, in.line) })
+	return installConfig(ctx, l, m, diskStore{}, c, password, source, func(resolved *Config) error {
+		if err := setupVerification(p, in.line); err != nil {
+			return err
+		}
+		*resolved = p.Config
+		return nil
+	})
 }
 func showStatus(ctx context.Context, l Layout, m TaskManager) error {
 	p, err := m.State(ctx)
@@ -490,6 +512,7 @@ func monitor(ctx context.Context, l Layout, once bool) error {
 	}
 	log := FileLog{l.LogPath, once}
 	p := newPortal(c, password, log, ctx)
+	p.CachePath = filepath.Join(l.DataDir, "ac-id-cache.json")
 	defer func() { p.Password = ""; password = "" }()
 	if err = log.Emit(fmt.Sprintf("MONITOR_STARTED 监控已启动 / Monitor started; uid=%d; interval=%ds", os.Getuid(), c.Interval)); err != nil {
 		return err

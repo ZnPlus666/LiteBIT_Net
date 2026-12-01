@@ -10,7 +10,7 @@ for mode in link2user link2PC; do
     mkdir -p "$folder/bin"
     for arch in amd64 arm64; do
         GOOS=linux GOARCH="$arch" go build -trimpath -buildvcs=false \
-            -ldflags "-s -w -X main.mode=$mode -X main.buildVersion=native-v2-$mode" \
+            -ldflags "-s -w -X main.mode=$mode -X main.buildVersion=native-v3-$mode" \
             -o "$folder/bin/litebit_linux_${mode}_$arch" .
     done
     (cd "$folder" && sha256sum bin/litebit_linux_* > SHA256SUMS)

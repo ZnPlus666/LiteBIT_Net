@@ -3,9 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net"
-	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -15,14 +13,24 @@ import (
 
 type response map[string]any
 
-func (r response) text(key string) string { s, _ := r[key].(string); return s }
+func (r response) text(key string) string {
+	switch v := r[key].(type) {
+	case string:
+		return v
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	}
+	return ""
+}
 
 type PortalError struct{ Code string }
 
 func (e PortalError) Error() string { return e.Code }
 func safeCode(s string) string {
 	switch s {
-	case "ok", "not_online", "not_online_error", "password_error", "user_not_exist", "ip_already_online_error", "logout_error":
+	case "0", "ok", "not_online", "not_online_error", "password_error", "user_not_exist", "ip_already_online_error", "logout_error":
+		return s
+	case "PasswordError", "UserNotExist", "ChallengeExpireError", "ChallengeError", "login_error":
 		return s
 	}
 	if regexp.MustCompile(`^E[0-9]{3,6}$`).MatchString(s) {
@@ -58,15 +66,25 @@ func parseResponse(body []byte) (response, error) {
 
 type Logger interface{ Emit(string) error }
 type Portal struct {
-	Config      Config
-	Password    string
-	Log         Logger
-	Context     context.Context
-	Session     func(context.Context) bool
-	RequestHook func(string, url.Values, time.Duration) (response, error)
-	RouteHook   func() (string, error)
-	Now         func() time.Time
-	Sleep       func(time.Duration)
+	Config          Config
+	Password        string
+	Log             Logger
+	Context         context.Context
+	Session         func(context.Context) bool
+	RequestHook     func(string, url.Values, time.Duration) (response, error)
+	RouteHook       func() (string, error)
+	Now             func() time.Time
+	Sleep           func(time.Duration)
+	Network         *Network
+	NetworksHook    func() ([]Network, error)
+	DetectHook      func() (string, error)
+	CachePath       string
+	CacheRead       func(string) string
+	CacheWrite      func(string, string) error
+	FallbackPending bool
+	AcIDPrepared    bool
+	LastCode        string
+	Nonce           uint64
 }
 
 func newPortal(c Config, password string, log Logger, ctx context.Context) *Portal {
@@ -93,85 +111,10 @@ func (p *Portal) routeIP() (string, error) {
 	if p.RouteHook != nil {
 		return p.RouteHook()
 	}
-	u, _ := url.Parse(p.Config.Server)
-	port := u.Port()
-	if port == "" {
-		port = "80"
-		if u.Scheme == "https" {
-			port = "443"
-		}
+	if p.Network == nil {
+		return "", PortalError{"physical_network_unavailable"}
 	}
-	conn, err := net.DialTimeout("udp4", net.JoinHostPort(u.Hostname(), port), time.Second)
-	if err != nil {
-		return "", PortalError{"route_unavailable"}
-	}
-	defer conn.Close()
-	return conn.LocalAddr().(*net.UDPAddr).IP.String(), nil
-}
-func (p *Portal) request(path string, params url.Values, budget time.Duration) (response, error) {
-	if p.RequestHook != nil {
-		return p.RequestHook(path, params, budget)
-	}
-	ctx, cancel := context.WithTimeout(p.Context, budget)
-	defer cancel()
-	if ctx.Err() != nil {
-		return nil, PortalError{"operation_cancelled"}
-	}
-	if p.Session != nil && !p.Session(ctx) {
-		if ctx.Err() != nil {
-			return nil, PortalError{"request_timeout"}
-		}
-		return nil, PortalError{"session_inactive"}
-	}
-	if ctx.Err() != nil {
-		return nil, PortalError{"request_timeout"}
-	}
-	u, err := url.Parse(p.Config.Server)
-	if err != nil {
-		return nil, PortalError{"request_failed"}
-	}
-	q := url.Values{}
-	for k, values := range params {
-		q[k] = append([]string(nil), values...)
-	}
-	stamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
-	q.Set("callback", "jQuery_litebit_"+stamp)
-	q.Set("_", stamp)
-	u.Path = strings.TrimRight(u.Path, "/") + path
-	u.RawQuery = q.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return nil, PortalError{"request_failed"}
-	}
-	req.Header.Set("User-Agent", "LiteBIT_Net/Linux")
-	req.Header.Set("X-Requested-With", "XMLHttpRequest")
-	req.Header.Set("Referer", p.Config.Server+"/srun_portal_pc?ac_id="+p.Config.AcID+"&theme=bit")
-	// No proxy environment, no redirects, no retries, no logged credential URLs.
-	transport := &http.Transport{Proxy: nil, DisableKeepAlives: true, DialContext: (&net.Dialer{Timeout: budget}).DialContext, ResponseHeaderTimeout: budget, MaxResponseHeaderBytes: 65536}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Do(req)
-	if err != nil {
-		if p.Context.Err() != nil {
-			return nil, PortalError{"operation_cancelled"}
-		}
-		if ctx.Err() != nil {
-			return nil, PortalError{"request_timeout"}
-		}
-		return nil, PortalError{"request_failed"}
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return nil, PortalError{"http_" + strconv.Itoa(resp.StatusCode)}
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 65537))
-	if ctx.Err() != nil {
-		return nil, PortalError{"request_timeout"}
-	}
-	if err != nil || len(body) > 65536 {
-		return nil, PortalError{"request_failed"}
-	}
-	return parseResponse(body)
+	return p.Network.Address, nil
 }
 func (p *Portal) query() (response, error) {
 	return p.request("/cgi-bin/rad_user_info", nil, 8*time.Second)
@@ -238,29 +181,63 @@ func (p *Portal) confirmation() string {
 	return "Unknown"
 }
 func (p *Portal) login(strict bool) string {
+	if !p.AcIDPrepared {
+		p.resolveAcID()
+		p.AcIDPrepared = true
+	}
+	return p.withAcID(func() string { return p.loginCore(strict || p.FallbackPending) })
+}
+func (p *Portal) loginCore(strict bool) string {
+	if p.FallbackPending {
+		p.emit("AC_ID_TRY 正在尝试认证参数 / Trying authentication parameter; ac_id=" + p.Config.AcID)
+	}
 	ip, err := p.routeIP()
 	if err != nil {
 		p.emit("LOGIN_FAILED 自动登录失败 / Automatic login failed; code=" + errorCode(err))
 		return "Failed"
 	}
-	r, err := p.request("/cgi-bin/get_challenge", url.Values{"username": {p.Config.Username}, "ip": {ip}}, 8*time.Second)
-	if err != nil || r.text("error") != "ok" || r.text("challenge") == "" {
-		p.emit("CHALLENGE_FAILED 获取认证挑战值失败，下次检查时重试。 / Failed to obtain the authentication challenge; retry on the next check.")
-		return "Failed"
-	}
-	if r.text("client_ip") != "" {
-		ip = safeIP(r.text("client_ip"))
-		if ip == "unknown" {
+	var r response
+	for alignment := 0; alignment < 2; alignment++ {
+		r, err = p.request("/cgi-bin/get_challenge", url.Values{"username": {p.Config.Username}, "ip": {ip}}, 8*time.Second)
+		if err != nil || r.text("error") != "ok" || r.text("challenge") == "" {
+			p.LastCode = "challenge_failed"
+			p.emit("CHALLENGE_FAILED 获取认证挑战值失败，下次检查时重试。 / Failed to obtain the authentication challenge; retry on the next check.")
 			return "Failed"
 		}
+		reported := r.text("client_ip")
+		if reported == "" || reported == ip {
+			break
+		}
+		parsed := net.ParseIP(reported)
+		if parsed == nil || parsed.To4() == nil || alignment == 1 {
+			p.LastCode = "challenge_ip_mismatch"
+			p.emit("LOGIN_FAILED 自动登录失败 / Automatic login failed; code=challenge_ip_mismatch")
+			return "Failed"
+		}
+		// The token belongs to the requested IP. Fetch a NEW token after alignment.
+		ip = parsed.String()
 	}
 	r, err = p.request("/cgi-bin/srun_portal", loginParameters(p.Config.Username, p.Password, ip, r.text("challenge"), p.Config.AcID), 8*time.Second)
 	if err != nil {
+		p.LastCode = errorCode(err)
 		p.emit("LOGIN_FAILED 自动登录失败 / Automatic login failed; code=" + errorCode(err))
 		return "Failed"
 	}
 	if r.text("error") != "ok" || strings.Contains(strings.ToLower(r.text("suc_msg")), "already_online") {
-		p.emit("LOGIN_FAILED 自动登录失败 / Automatic login failed; code=" + safeCode(r.text("error")) + "；下次检查时重试。 / Retry on the next check.")
+		p.LastCode = safeCode(r.text("error"))
+		for _, key := range []string{"ecode", "res", "error_msg", "message"} {
+			if code := safeCode(r.text(key)); code != "unknown_status" && code != "missing_status" && code != "ok" && code != "0" {
+				p.LastCode = code
+				break
+			}
+		}
+		for _, key := range []string{"error", "ecode", "res", "error_msg", "message"} {
+			if code := safeCode(r.text(key)); terminalCredentialCode(code) {
+				p.LastCode = code
+				break
+			}
+		}
+		p.emit("LOGIN_FAILED 自动登录失败 / Automatic login failed; code=" + p.LastCode + "; portal_error=" + safeCode(r.text("error")) + "; ecode=" + safeCode(r.text("ecode")) + "; res=" + safeCode(r.text("res")))
 		return "Failed"
 	}
 	p.emit("LOGIN_ACCEPTED 登录请求已接受，正在核实认证状态。 / Login request accepted; verifying authentication status.")
@@ -276,6 +253,8 @@ func (p *Portal) login(strict bool) string {
 	return "Failed"
 }
 func (p *Portal) check() bool {
+	p.Network = nil
+	p.AcIDPrepared = false
 	r, err := p.query()
 	if err != nil {
 		p.emit("CHECK_FAILED 检查或登录失败 / Check or login failed; code=" + errorCode(err))
@@ -293,6 +272,14 @@ func (p *Portal) check() bool {
 	return p.login(false) == "Verified"
 }
 func (p *Portal) verify(allowDisconnect bool) string {
+	if !p.AcIDPrepared {
+		p.Network = nil
+		p.resolveAcID()
+		p.AcIDPrepared = true
+	}
+	return p.withAcID(func() string { return p.verifyCore(allowDisconnect) })
+}
+func (p *Portal) verifyCore(allowDisconnect bool) string {
 	r, err := p.query()
 	if err != nil {
 		p.emit("VERIFY_FAILED 新凭据验证未成功 / New credential verification did not succeed; code=" + errorCode(err))
@@ -341,7 +328,7 @@ func (p *Portal) verify(allowDisconnect bool) string {
 		return "Failed"
 	}
 	p.emit("VERIFY_LOGIN 正在使用新凭据登录…… / Logging in with the new credentials...")
-	result := p.login(true)
+	result := p.loginCore(true)
 	if result == "Verified" {
 		p.emit("CREDENTIALS_VALID 新凭据验证成功。 / New credentials verified.")
 	}
